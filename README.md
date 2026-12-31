@@ -52,6 +52,18 @@ npm run dev -- --hostname 127.0.0.1 --port 3000
 
 发布前相关离线检查通过；完整业务黄金集仍有未完成项，不宣称所有场景正确。首购归属、复杂跨期计算、大表和多人并发仍有限制。模型调用可能收费；密钥只放本机，不要提交 `.env` 或写进 `NEXT_PUBLIC_` 配置。
 
+### 多轮业务回归
+
+激活上面的虚拟环境，在仓库根目录运行以下命令。首次运行需要缓存分词器词表。每次回放换一个新的运行名。
+
+```powershell
+python -X utf8 scripts/score_analyst_workflow.py --replay review-01 --require-pass
+```
+
+打开 `evals/runs/analyst-workflow-v1/review-01/report/lifecycle.md`。A07 从 2 月改到 1 月，再改成扣已结退款后的金额。报告把用户改口径、旧图回归、后续修复和重复查询分开记录。A05 核对退款与净利润边界。
+
+回放使用脚本化模型决策，实际走上传、`/ask`、固定契约、查询、历史与导出，零提供商请求。完整业务验收仍需人工复核。详见[运行方法和指标](evals/workflow_lifecycle.md)与[本次回放和反例](evals/workflow_lifecycle_run.md)。
+
 ## 来源与许可
 
 基于 [Devam Shah / DataPilot](https://github.com/devamshah22/datapilot) 持续改造，保留 MIT 许可与原作者署名。本分支重点改进分析师工作流、固定计算契约、清洗影响和可信交付；贡献范围见 [NOTICE](NOTICE.md)，许可证见 [LICENSE](LICENSE)。
