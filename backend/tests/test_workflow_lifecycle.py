@@ -9,9 +9,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from evals.analyst_workflow_scoring import evaluate_run, execution_evidence
+from evals.analyst_workflow_scoring import download_verdict, evaluate_run, execution_evidence
 from evals.workflow_lifecycle import score_timeline
 from scripts.replay_analyst_workflow import replay_cases
+from scripts.run_analyst_workflow_eval import PACK
+from test_chat_storage import storage_app  # noqa: F401
 
 CHANGES = {
     "T1": {"add": ["feb", "chart"]},
@@ -222,6 +224,26 @@ def test_stale_middle_chart_is_a_regression_even_with_a_correct_final_answer(rec
             "period.jan",
         ),
         ("A07", 2, lambda t: t.update(queries=[]), "execution"),
+        ("A07", 2, lambda t: t.update(trace=[]), "execution"),
+        ("A07", 1, lambda t: t["final"]["evidence"].update(budget_exhausted=True), "execution"),
+        (
+            "A07",
+            1,
+            lambda t: t["final"]["analysis_report"]["sources"][0]["table"].update(rows=[]),
+            "delivery",
+        ),
+        (
+            "A07",
+            1,
+            lambda t: t["final"]["analysis_report"]["coverage"][1].update(evidence_ids=["S1.R1"]),
+            "delivery",
+        ),
+        (
+            "A07",
+            1,
+            lambda t: t["final"]["analysis_process"].update(evidence_signature="old"),
+            "history",
+        ),
         (
             "A05",
             0,
@@ -260,6 +282,90 @@ def test_missing_turn_and_replaced_history_do_not_earn_credit(recording):
     assert result["turns"][1]["checks"]["history"] == "fail"
     assert set(result["turns"][2]["checks"].values()) == {"not_run"}
     assert not result["last_turn_success"] and not result["lifecycle_success"]
+
+
+def test_recorded_rows_do_not_certify_an_unfinished_recording(recording):
+    path = recording / "cases/A07.json"
+    case = json.loads(path.read_text(encoding="utf-8"))
+    case["status"] = "running"
+    path.write_text(json.dumps(case), encoding="utf-8")
+    result = evaluate_run(recording)["cases"]["A07"]
+    assert result["turns"][1]["complete"]
+    assert set(result["turns"][2]["checks"].values()) == {"pending"}
+    assert not result["lifecycle_success"]
+
+
+def test_duplicate_old_message_cannot_hide_a_missing_history_entry(recording):
+    path = recording / "history/A07-T3.json"
+    history = json.loads(path.read_text(encoding="utf-8"))
+    earlier = [m for m in history["messages"] if m["role"] == "assistant"]
+    earlier[1].update(earlier[0])
+    path.write_text(json.dumps(history), encoding="utf-8")
+    assert evaluate_run(recording)["cases"]["A07"]["turns"][2]["checks"]["history"] == "fail"
+
+
+def test_replay_and_scoring_sources_are_auditable_separately(replay):
+    config = json.loads((replay / "configuration.json").read_text(encoding="utf-8"))
+    report = evaluate_run(replay)
+    for name in ("scripts/replay_analyst_workflow.py", "scripts/run_analyst_workflow_eval.py"):
+        assert (
+            config["sources"][name]
+            == hashlib.sha256((PACK.parents[1] / name).read_bytes()).hexdigest()
+        )
+    assert "backend/app/analysis_pipeline.py" in config["sources"]
+    assert "evals/workflow_lifecycle.py" in report["scoring_sources"]
+    assert "evals/analyst_workflow_scoring.py" in report["scoring_sources"]
+
+
+async def test_a08_online_export_preserves_unknown_missing_and_explicit_zero(storage_app, tmp_path):  # noqa: F811
+    """Independent fixture + HTTP export check only. No credit toward a full A08 session."""
+    from app.tools.dataset_manager import get_dataset_manager
+    from app.tools.query_results import save_result
+
+    client, _, _ = storage_app
+    sid = "a08-online"
+    source = PACK / "data/presentation/daily_sales.csv"
+    upload = await client.post(
+        f"/sessions/{sid}/upload", files={"files": (source.name, source.read_bytes(), "text/csv")}
+    )
+    assert upload.status_code == 200 and not upload.json()["errors"]
+    dataset = get_dataset_manager().get(sid)
+    frame = dataset.execute(
+        """
+        WITH calendar AS (
+            SELECT unnest(generate_series(DATE '2026-02-01', DATE '2026-02-05', INTERVAL 1 DAY)) AS d
+        ), online AS (
+            SELECT sale_date::DATE AS d, SUM(amount) AS known_amount,
+                   COUNT(*) AS records, COUNT(*) - COUNT(amount) AS unknowns
+            FROM daily_sales WHERE channel='online' GROUP BY sale_date
+        )
+        SELECT strftime(c.d, '%Y-%m-%d') AS date, o.known_amount,
+               COALESCE(o.records, 0) AS recorded_cells, COALESCE(o.unknowns, 0) AS unknown_cells
+        FROM calendar c LEFT JOIN online o ON c.d = o.d ORDER BY c.d
+        """,
+        as_frame=True,
+    )
+    result_id = save_result(sid, frame)
+    url = f"/sessions/{sid}/results/{result_id}"
+    result = (await client.get(url, params={"offset": 0})).json()
+    teacher = json.loads((PACK / "answers.json").read_text(encoding="utf-8"))["answers"]
+    assert result["rows"] == teacher["online_daily"]["rows"]
+    assert [
+        (r["known_amount"], r["recorded_cells"], r["unknown_cells"]) for r in result["rows"][1:4]
+    ] == [(None, 1, 1), (None, 0, 0), (0, 1, 0)]
+    response = await client.get(url + "/export")
+    path = tmp_path / "exports" / "A08-T2"
+    path.parent.mkdir()
+    path.with_suffix(".json").write_text(
+        json.dumps({"http_status": response.status_code, "result_id": result_id}), encoding="utf-8"
+    )
+    path.with_suffix(".csv").write_bytes(response.content)
+    result["result_id"] = result_id
+    assert download_verdict(tmp_path, path.name, result) == "pass"
+    path.with_suffix(".csv").write_bytes(
+        response.content.replace(b"2026-02-03,,", b"2026-02-03,0,")
+    )
+    assert download_verdict(tmp_path, path.name, result) == "fail"
 
 
 def test_cli_reports_all_attempts_and_returns_nonzero_for_a_missing_chart(recording, tmp_path):

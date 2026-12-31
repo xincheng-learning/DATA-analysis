@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from scripts.run_analyst_workflow_eval import PACK, prompt_for, record_case, save
+from scripts.run_analyst_workflow_eval import PACK, prompt_for, record_case, save, source_hashes
 
 REPLAY_CASES = ("A05", "A07")
 
@@ -156,6 +156,7 @@ async def replay_cases(output: Path, selected=REPLAY_CASES):
             "live_model_called": False,
             "provider_requests": 0,
             "pack_sha256": hashlib.sha256((PACK / "manifest.json").read_bytes()).hexdigest(),
+            "sources": source_hashes(Path(__file__).resolve()),
             "cases": list(selected),
             "scope": "Scripted router, chart choices and report language. Real upload, /ask, history and CSV.",
         },

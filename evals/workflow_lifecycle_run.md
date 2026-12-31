@@ -7,7 +7,7 @@
 ## 受控回放
 
 ```sh
-python -X utf8 scripts/score_analyst_workflow.py --replay validation-v1 --require-pass
+python -X utf8 scripts/score_analyst_workflow.py --replay validation-v2 --require-pass
 ```
 
 | 轮次 | 交付核验 | 表内合计（元） | 成功调用查询次数 | 其中重复 | 应用重试 |
@@ -21,6 +21,10 @@ python -X utf8 scripts/score_analyst_workflow.py --replay validation-v1 --requir
 5 轮自动检查均通过，两项任务的最终分和生命周期分均为 100。两项任务的末轮、最后适用检查和全程自动达标数均为 2/2。业务成功率留空。每轮同一版本的最终查询都在 `router` 和 `execute_sql` 各成功调用一次。共观察到 12 次成功调用，其中 5 次重复，应用重试 0 次。评测保留这些调用，尚未优化产品执行路径。
 
 独立用 CSV 和十进制定点算术按订单归集商品与已结退款，再按地区汇总。1 月华东的 O01 有两条明细，商品为 2 × 100 + 50 = 250，已结退款为 30 + 20 = 50。直接把明细与退款相连会重复计数。1 月华东、华北、华南退款后分别为 200、225、240 元。2 月 O08 的 25 元仍待结算，不得扣除。核对以全表逐行为准，合计仅供快速阅读。
+
+## A08 的导出专项检查
+
+`python -X utf8 -m pytest -q backend/tests/test_workflow_lifecycle.py -k a08_online_export` 使用原始 `daily_sales.csv`，实际上传后通过会话 DuckDB 查询线上数据、保存结果、读取首行起的完整五天并下载 CSV。按天逐行与 `online_daily` 核对，2 月 2 日有一条未知金额记录，3 日无记录，4 日有一条明确为 0 的记录。把导出副本中 3 日的空金额写成 0 会被拒绝。此测试只覆盖数据与导出，未执行 A08 的多轮图表任务，不计入上面的 5 轮成绩。
 
 ## 负对照
 
@@ -49,10 +53,14 @@ python -X utf8 -m pytest -q --tb=short
 
 首次运行时词表下载返回 403。使用公开发行包中的相同词表，按 Python `tiktoken` 内置 SHA-256 验证后缓存，在基线和改动版使用相同环境。原相关测试不含新增文件，缓存就绪后为 27 通过、1 失败。失败项为 `test_frozen_pack_and_actual_csv_are_consistent`。仅恢复原清单所需的检出换行约定后，原始校验入口通过，覆盖 8 个任务、20 条消息、21 组参考事实。未改写冻结答案、清单或生成脚本。
 
-本次相关测试 58 通过，含新增 30 项。完整后端基线为 1003 通过、35 失败、15 跳过，改动后为 1034 通过、34 失败、15 跳过。按 pytest 测试名比较，无新增失败。全量仍未通过，已见内存会话后端缺少历史读取方法、重试次数不符、缺少图形文件、其他测试包哈希差异以及 Linux 下的 Windows 密钥存储限制。原有多轮测试单独运行通过，在全量套件中仍受会话后端状态影响。
+本次相关测试 67 项通过，含新增 39 项。完整后端基线为 1003 通过、35 失败、15 跳过，改动后为 1056 通过、21 失败、15 跳过。按 pytest 测试名比较，原有 14 项失败已消除，无新增失败。保护冻结文件换行后消除 1 项，隔离本地会话测试后又消除 13 项。
+
+运行 `python -X utf8 -m pytest -q backend/tests/test_api.py backend/tests/test_multiturn_quality.py --tb=short` 可复查顺序依赖。先运行内存 API 测试会影响后续本地追问，路由器读到另一个存储后端。让测试夹具在初始化及重启时同步使用该测试的 SQLite 会话后，两组测试从 6 通过、2 失败变为 7 通过、1 失败。剩余项为 `test_ask_accepts_json_body_and_returns_full_response`。产品会话代码未变。
+
+全量仍未通过。现有失败包括重试次数与预期不同、内存后端缺少历史读取方法、缺少图形文件、其他黄金集哈希差异、Linux 下 Windows 密钥存储限制和部分交付断言失败。未改变这些用例的判定标准，也未重新生成冻结答案。
 
 <details>
-<summary>本次全量运行仍失败的 34 项</summary>
+<summary>本次全量运行仍失败的 21 项</summary>
 
 ~~~text
 backend/tests/test_agent_retry_flow.py::test_validation_failure_stops_with_feedback_at_budget[SELECT customer FROM orders WHERE price < 0]
@@ -67,27 +75,14 @@ backend/tests/test_boards.py::test_nested_investigation_sources_use_exact_paths_
 backend/tests/test_calculation_contract.py::test_router_repairs_only_the_invalid_plan_once_and_preserves_the_request[True]
 backend/tests/test_calculation_contract.py::test_router_repairs_only_the_invalid_plan_once_and_preserves_the_request[False]
 backend/tests/test_chart_gold_v2.py::test_new_reference_is_frozen_and_does_not_change_v1
-backend/tests/test_cleaning_assistant.py::test_cleaning_graph_has_no_sql_and_memory_keeps_only_proposed_state
-backend/tests/test_cleaning_assistant.py::test_graph_keeps_the_actual_cleaning_receipt_in_the_api_response
 backend/tests/test_database_settings.py::test_database_password_encrypted_and_bound_to_exact_connection
 backend/tests/test_grouped_clarification.py::test_grouped_confirmation_resumes_real_sql_with_only_the_analysts_choices
 backend/tests/test_live_gold_eval.py::test_supplementary_gold_is_frozen_and_uses_new_inputs
-backend/tests/test_local_api.py::test_python_receipt_survives_response_restart_and_context[False]
-backend/tests/test_local_api.py::test_python_receipt_survives_response_restart_and_context[True]
 backend/tests/test_local_api.py::test_declared_calculation_and_constraint_receipts_survive_restart
-backend/tests/test_local_api.py::test_local_query_uses_real_graph_and_saves_answer
-backend/tests/test_local_api.py::test_data_overview_saves_real_partial_previews_without_inventing_a_sql_run
 backend/tests/test_local_api.py::test_model_settings_cannot_change_during_another_tabs_running_task
 backend/tests/test_local_api.py::test_thinking_mode_save_read_cache_switch_and_connection_test_agree
 backend/tests/test_local_api.py::test_empty_query_delivery_and_coverage_survive_history_restart
-backend/tests/test_local_api.py::test_pseudo_tool_reply_is_not_saved_as_a_successful_business_answer
-backend/tests/test_multiturn_quality.py::test_followups_keep_scope_both_metrics_and_stop_at_missing_costs
-backend/tests/test_product_workflow.py::test_cancel_after_cleaning_preserves_receipt_and_skips_board
-backend/tests/test_product_workflow.py::test_selected_board_can_be_updated_from_chat_without_changing_the_attachment_snapshot
-backend/tests/test_task_api.py::test_task_real_graph_evidence_survives_restart
-backend/tests/test_task_api.py::test_cancel_in_actual_graph_prevents_sql_execution_and_data_changes
 backend/tests/test_task_api.py::test_thinking_change_is_blocked_until_inflight_task_finishes_cancelling
-backend/tests/test_task_api.py::test_ordinary_question_can_use_the_bounded_investigation_and_report
 backend/tests/test_workbench_api.py::test_cleaning_four_operations_query_and_undo_form_one_versioned_journey
 ~~~
 

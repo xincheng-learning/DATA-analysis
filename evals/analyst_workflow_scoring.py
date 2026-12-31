@@ -12,7 +12,7 @@ from statistics import mean
 
 from evals.gold_dataset import compare_rows
 from evals.workflow_lifecycle import score_timeline
-from scripts.run_analyst_workflow_eval import PACK, prompt_for
+from scripts.run_analyst_workflow_eval import PACK, ROOT, prompt_for
 
 # Only the deltas are authored. The current table is checked against the original
 # per-turn facts, separately from retained requirements like version and grain.
@@ -85,9 +85,23 @@ def execution_evidence(record, previous_queries):
         previous_queries.setdefault(key, []).append(record["turn"])
     statement = (final.get("sql") or "").strip().rstrip(";").strip()
     sql_hash = sha(statement.encode()) if statement else None
+    evidence = final.get("evidence") or {}
+    trace = record.get("trace", [])
+    traced = (
+        trace == evidence.get("trace")
+        and not evidence.get("budget_exhausted")
+        and any(
+            step.get("node") == "execute_sql"
+            and step.get("status") == "succeeded"
+            and step.get("sql") == final.get("sql")
+            and step.get("row_count") == final.get("row_count")
+            for step in trace
+        )
+    )
     return {
         "sql_sha256": sql_hash,
-        "executed": "execute_sql" in groups.get((final.get("data_version"), sql_hash), []),
+        "executed": traced
+        and "execute_sql" in groups.get((final.get("data_version"), sql_hash), []),
         "succeeded_calls": sum(map(len, groups.values())) if "queries" in record else None,
         "repeats": repeats,
         "retry_count": final.get("retry_count"),
@@ -138,9 +152,28 @@ def history_verdict(root, label, index, final, previous):
     if not current:
         return "pending"
     messages = [m for m in current.get("messages", []) if m["role"] == "assistant"]
-    if len(messages) != index + 1 or current.get("session_id") != final.get("session_id"):
+    ids = [m["id"] for m in messages]
+    if (
+        len(messages) != index + 1
+        or len(set(ids)) != len(ids)
+        or ids[:-1] != list(previous)
+        or current.get("session_id") != final.get("session_id")
+        or len(current["messages"]) < 2
+        or current["messages"][-2].get("role") != "user"
+        or current["messages"][-2].get("content") != final.get("question")
+    ):
         return "fail"
-    fields = ("result_id", "rows", "data_version", "analysis_scope", "chart_spec", "sql")
+    fields = (
+        "result_id",
+        "columns",
+        "rows",
+        "data_version",
+        "analysis_scope",
+        "chart_spec",
+        "sql",
+        "analysis_process",
+        "analysis_report",
+    )
     for message in messages:
         meta = message.get("metadata") or {}
         state = (meta.get("analysis_scope_state") or {}).get("status")
@@ -151,6 +184,37 @@ def history_verdict(root, label, index, final, previous):
         if any(meta.get(key) != reference.get(key) for key in fields):
             return "fail"
     return "pass"
+
+
+def valid_report(final, required):
+    """Check the table a reviewer sees and resolve coverage against current evidence cards."""
+    report = final.get("analysis_report") or {}
+    process = final.get("analysis_process") or {}
+    sources = report.get("sources") or []
+    table = sources[0].get("table") or {} if len(sources) == 1 else {}
+    cards = {card["id"]: card for card in report.get("evidence", [])}
+    if not (
+        process.get("evidence_status") == "available"
+        and process.get("evidence_signature")
+        and process.get("brief") == report.get("brief") == final.get("analysis_brief")
+        and table.get("rows") == final.get("rows")
+        and table.get("columns") == final.get("columns")
+        and table.get("total_rows") == final.get("row_count")
+        and len(cards) == len(report.get("evidence", []))
+    ):
+        return False
+    linked = set()
+    for item in report.get("coverage", []):
+        kind = item["answer_type"]
+        if kind not in required or item["status"] != "answered" or not item.get("linked"):
+            continue
+        refs = [cards.get(key, {}) for key in item.get("evidence_ids", [])]
+        target = "chart_artifact" if kind == "chart" else "row"
+        if all(card.get("data_version") == final.get("data_version") for card in refs) and any(
+            card.get("kind") == target for card in refs
+        ):
+            linked.add(kind)
+    return required <= linked
 
 
 def valid_source(final, upload_version, hashes):
@@ -336,13 +400,7 @@ def check_commerce(root, case, index, data, record, active, answers, previous, e
         else "pending",
         "history": history_verdict(root, label, index, final, previous),
         "delivery": verdict(
-            scope.get("result_status") == "complete"
-            and required
-            <= {
-                item["answer_type"]
-                for item in linked
-                if item["status"] == "answered" and item.get("linked")
-            }
+            scope.get("result_status") == "complete" and valid_report(final, required)
         ),
         f"fact.{fact}": verdict(
             final.get("row_count") == len(actual)
@@ -447,6 +505,13 @@ def evaluate_case(root, case, answers):
         ):
             observations[tid] = dict.fromkeys(scope["active"], "unavailable")
         elif (
+            tid == ids[-1]
+            and len(ids) == len(planned)
+            and data.get("status") != "recorded_not_graded"
+        ):
+            observations[tid] = dict.fromkeys(scope["active"], "pending")
+            info["review_reason"] = "unfinished_recording"
+        elif (
             final.get("session_id") != data.get("session_id")
             or final.get("question") != record["question"]
         ):
@@ -520,6 +585,15 @@ def evaluate_run(root: Path, selected=None):
     return {
         "summary": summary,
         "pack_sha256": config["pack_sha256"],
+        "scoring_sources": {
+            name: sha((ROOT / name).read_bytes())
+            for name in (
+                "evals/analyst_workflow_scoring.py",
+                "evals/workflow_lifecycle.py",
+                "evals/gold_dataset.py",
+                "scripts/score_analyst_workflow.py",
+            )
+        },
         "mode": config.get("mode", "unverified_recording"),
         "provider_requests": len(list((root / "requests").glob("*.json"))),
         "cases": results,

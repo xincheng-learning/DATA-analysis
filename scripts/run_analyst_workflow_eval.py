@@ -16,6 +16,12 @@ PACK = ROOT / 'evals/analyst_workflow_gold_v1'
 from evals.live_budget import write_json as save  # noqa: E402
 
 
+def source_hashes(*additional):
+    """Identify the recorder and application code independently of later grading."""
+    sources = [*sorted((ROOT / "backend/app").rglob("*.py")), Path(__file__).resolve(), *additional]
+    return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
+
+
 def prompt_for(case, index):
     message = case['turns'][index]['message']
     if index == 0:
@@ -176,8 +182,7 @@ async def run(args):
     status = model_settings.get_model_status()
     output = ROOT / 'evals/runs/analyst-workflow-v1' / args.name
     metadata = {'mode': 'provider', 'model': status, 'cases': selected, 'pack_sha256': hashlib.sha256((PACK / 'manifest.json').read_bytes()).hexdigest(),
-        'sources': {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in [*sorted((ROOT / 'backend/app').rglob('*.py')), Path(__file__).resolve()]},
+        'sources': source_hashes(),
         'scope': 'Real ASGI upload and /ask; saved provider configuration, no auto retries; browser and rendered appearance not certified.',
         'base_client_max_output_tokens': 16384,
         'application_token_policy': 'Per-stage output limits in backend/app/execution.py; source hash captured above.',
