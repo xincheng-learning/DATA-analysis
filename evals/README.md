@@ -4,6 +4,8 @@ This directory holds versioned gold standards, independent teachers, offline sco
 
 ## Current entry points
 
+- [Analyst workflow lifecycle](workflow_lifecycle.md) runs controlled A05/A07 sessions through the application or scores saved recordings. See the [offline run and stale-chart control](workflow_lifecycle_run.md) for scope and known failures.
+
 - [gold_v1](gold_v1/README.md): 72 cases / 78 turns, with grouped development/validation/test splits.
 - [gold_v2](gold_v2/README.md): supplementary business inputs; original results remain separate.
 - [reliability_v1](reliability_v1/README.md): 36 original synthetic semantic canaries, runnable wrong answers, production gate checks and source/limitation notes. Development calibration only.

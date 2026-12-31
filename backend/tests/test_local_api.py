@@ -29,6 +29,9 @@ async def local_app(monkeypatch, tmp_path):
     state = SimpleNamespace(manager=DatasetManager(), store=SessionStore(
         backend=SQLiteBackend(tmp_path / "datapilot.sqlite3"),
     ))
+    # Router and analysis preparation resolve the session singleton at each turn.
+    # Keep them on this test's SQLite history even after an in-memory API test.
+    monkeypatch.setattr("app.session._store", state.store)
     monkeypatch.setattr(main, "get_session_store", lambda: state.store)
     monkeypatch.setattr(graph, "get_session_store", lambda: state.store)
     monkeypatch.setattr(main, "get_dataset_manager", lambda: state.manager)
@@ -45,6 +48,7 @@ async def local_app(monkeypatch, tmp_path):
             dataset.close()
         state.manager = DatasetManager()
         state.store = SessionStore(backend=SQLiteBackend(tmp_path / "datapilot.sqlite3"))
+        monkeypatch.setattr("app.session._store", state.store)
 
     llm.reset_cache()
     transport = httpx.ASGITransport(app=main.app, client=("127.0.0.1", 12345))

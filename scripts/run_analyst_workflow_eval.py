@@ -4,15 +4,22 @@ import asyncio
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import sys
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'backend'), str(ROOT)]
 PACK = ROOT / 'evals/analyst_workflow_gold_v1'
-from evals.live_budget import write_json as save
+from evals.live_budget import write_json as save  # noqa: E402
+
+
+def source_hashes(*additional):
+    """Identify the recorder and application code independently of later grading."""
+    sources = [*sorted((ROOT / "backend/app").rglob("*.py")), Path(__file__).resolve(), *additional]
+    return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
 
 
 def prompt_for(case, index):
@@ -32,9 +39,137 @@ def evidence_leaves(value, path='root'):
             yield from evidence_leaves(step.get('result', step), f'{path}-{flow}-{index}')
 
 
+def observe_queries(dataset, task, queries):
+    """Measure actual SessionDataset.execute calls, including preparation and retries."""
+    from app.tools.data_workbench import workbench_snapshot
+
+    execute = dataset.execute
+
+    def observed(sql, *args, **kwargs):
+        statement = sql.strip().rstrip(";").strip()
+        entry = {
+            "node": task.trace[-1]["node"] if task.trace else "outside_graph",
+            "data_version": workbench_snapshot(dataset),
+            "sql_sha256": hashlib.sha256(statement.encode()).hexdigest(),
+            "status": "failed",
+        }
+        queries.append(entry)
+        result = execute(sql, *args, **kwargs)
+        entry["status"] = "succeeded"
+        return result
+
+    return patch.object(dataset, "execute", observed)
+
+
+async def record_case(client, case, sid, output, transport=None):
+    """Record a single isolated session. No gold answers or scoring logic here."""
+    from app import execution
+    from app.analysis_contract_store import load_registry
+    from app.tools import dataset_manager
+    from app.tools.data_workbench import workbench_snapshot
+
+    destination = output / "cases" / f"{case['id']}.json"
+    if destination.exists():
+        print(json.dumps({"case": case["id"], "stage": "first_attempt_preserved"}), flush=True)
+        return
+    result = {
+        "id": case["id"],
+        "session_id": sid,
+        "title": case["title"],
+        "status": "running",
+        "turns": [],
+    }
+    save(destination, result)
+    files = sorted((PACK / "data" / case["profile"]).glob("*.csv"))
+    response = await client.post(
+        f"/sessions/{sid}/upload",
+        files=[("files", (p.name, p.read_bytes(), "text/csv")) for p in files],
+    )
+    save(
+        output / "uploads" / f"{case['id']}.json",
+        {"http_status": response.status_code, "response": response.json()},
+    )
+    if response.status_code != 200 or response.json().get("errors"):
+        result["status"] = "upload_failed"
+        save(destination, result)
+        return
+    dataset = dataset_manager.get_dataset_manager().get(sid)
+    result["upload_version"] = workbench_snapshot(dataset)
+    result["file_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    for index, turn in enumerate(case["turns"]):
+        prompt = prompt_for(case, index)
+        if transport is not None:
+            transport.label = f"{case['id']}-{turn['id']}"
+        task = execution.AnalysisTask(owner="local-user", session_id=sid)
+        token = execution._current.set(task)
+        record = {"turn": turn["id"], "question": prompt, "queries": []}
+        print(json.dumps({"case": case["id"], "turn": turn["id"], "stage": "started"}), flush=True)
+        started = time.monotonic()
+        try:
+            with observe_queries(dataset, task, record["queries"]):
+                response = await client.post("/ask", json={"session_id": sid, "question": prompt})
+            record.update(http_status=response.status_code, final=response.json())
+        except Exception as exc:
+            record["error_type"] = type(exc).__name__
+        finally:
+            record.update(
+                seconds=round(time.monotonic() - started, 2),
+                trace=task.trace,
+                model_calls=task.model_calls,
+                usage=task.usage_records,
+            )
+            execution._current.reset(token)
+        record["definition_registry"] = load_registry(sid)
+        if transport is not None and transport.connection_failed:
+            record["provider_stopped"] = True
+        result["turns"].append(record)
+        save(destination, result)
+        for path, leaf in evidence_leaves(record.get("final", {})):
+            if leaf.get("chart_spec"):
+                save(
+                    output / "charts" / f"{case['id']}-{turn['id']}-{path}.json", leaf["chart_spec"]
+                )
+            if leaf.get("result_id"):
+                download = await client.get(f"/sessions/{sid}/results/{leaf['result_id']}/export")
+                if download.status_code == 200:
+                    export = output / "exports" / f"{case['id']}-{turn['id']}-{path}.csv"
+                    export.parent.mkdir(parents=True, exist_ok=True)
+                    export.write_bytes(download.content)
+                save(
+                    output / "exports" / f"{case['id']}-{turn['id']}-{path}.json",
+                    {"http_status": download.status_code, "result_id": leaf["result_id"]},
+                )
+        history = await client.get(f"/sessions/{sid}")
+        save(output / "history" / f"{case['id']}-{turn['id']}.json", history.json())
+        print(
+            json.dumps(
+                {
+                    "case": case["id"],
+                    "turn": turn["id"],
+                    "seconds": record["seconds"],
+                    "http_status": record.get("http_status"),
+                    "route": record.get("final", {}).get("route"),
+                    ("model_calls" if transport is not None else "scripted_calls"): record[
+                        "model_calls"
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        if transport is not None and transport.connection_failed:
+            result["status"] = "provider_stopped"
+            save(destination, result)
+            return
+    result["status"] = "recorded_not_graded"
+    save(destination, result)
+    dataset_manager.get_dataset_manager().close_session(sid)
+
+
 async def run(args):
     import httpx
-    from app import execution, llm, main, model_settings, session
+
+    from app import llm, main, model_settings, session
     from app.config import settings
     from app.tools import dataset_manager
 
@@ -46,9 +181,8 @@ async def run(args):
         raise RuntimeError('No saved model configuration; no settings changed.')
     status = model_settings.get_model_status()
     output = ROOT / 'evals/runs/analyst-workflow-v1' / args.name
-    metadata = {'model': status, 'pack_sha256': hashlib.sha256((PACK / 'manifest.json').read_bytes()).hexdigest(),
-        'sources': {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in [*sorted((ROOT / 'backend/app').rglob('*.py')), Path(__file__).resolve()]},
+    metadata = {'mode': 'provider', 'model': status, 'cases': selected, 'pack_sha256': hashlib.sha256((PACK / 'manifest.json').read_bytes()).hexdigest(),
+        'sources': source_hashes(),
         'scope': 'Real ASGI upload and /ask; saved provider configuration, no auto retries; browser and rendered appearance not certified.',
         'base_client_max_output_tokens': 16384,
         'application_token_policy': 'Per-stage output limits in backend/app/execution.py; source hash captured above.',
@@ -105,58 +239,10 @@ async def run(args):
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app, client=('127.0.0.1', 12345)), base_url='http://localhost:8000', timeout=600) as client:
                 for case in [c for c in cases if c['id'] in selected]:
-                    destination = output / 'cases' / f"{case['id']}.json"
-                    if destination.exists():
-                        print(json.dumps({'case': case['id'], 'stage': 'first_attempt_preserved'}), flush=True)
-                        continue
                     sid = f"awg-{args.name}-{case['id'].lower()}"
-                    result = {'id': case['id'], 'session_id': sid, 'title': case['title'], 'status': 'running', 'turns': []}
-                    save(destination, result)
-                    files = sorted((PACK / 'data' / case['profile']).glob('*.csv'))
-                    response = await client.post(f'/sessions/{sid}/upload', files=[('files', (p.name, p.read_bytes(), 'text/csv')) for p in files])
-                    save(output / 'uploads' / f"{case['id']}.json", {'http_status': response.status_code, 'response': response.json()})
-                    if response.status_code != 200 or response.json().get('errors'):
-                        result['status'] = 'upload_failed'
-                        save(destination, result)
-                        continue
-                    for index, turn in enumerate(case['turns']):
-                        prompt = prompt_for(case, index)
-                        transport.label = f"{case['id']}-{turn['id']}"
-                        task = execution.AnalysisTask(owner='local-user', session_id=sid)
-                        token = execution._current.set(task)
-                        record = {'turn': turn['id'], 'question': prompt}
-                        print(json.dumps({'case': case['id'], 'turn': turn['id'], 'stage': 'started'}), flush=True)
-                        started = time.monotonic()
-                        try:
-                            response = await client.post('/ask', json={'session_id': sid, 'question': prompt})
-                            record.update(http_status=response.status_code, final=response.json())
-                        except Exception as exc:
-                            record['error_type'] = type(exc).__name__
-                        finally:
-                            record.update(seconds=round(time.monotonic()-started, 2), trace=task.trace, model_calls=task.model_calls, usage=task.usage_records)
-                            execution._current.reset(token)
-                        result['turns'].append(record)
-                        save(destination, result)
-                        for path, leaf in evidence_leaves(record.get('final', {})):
-                            if leaf.get('chart_spec'):
-                                save(output / 'charts' / f"{case['id']}-{turn['id']}-{path}.json", leaf['chart_spec'])
-                            if leaf.get('result_id'):
-                                download = await client.get(f"/sessions/{sid}/results/{leaf['result_id']}/export")
-                                if download.status_code == 200:
-                                    export = output / 'exports' / f"{case['id']}-{turn['id']}-{path}.csv"
-                                    export.parent.mkdir(parents=True, exist_ok=True)
-                                    export.write_bytes(download.content)
-                                save(output / 'exports' / f"{case['id']}-{turn['id']}-{path}.json", {'http_status': download.status_code, 'result_id': leaf['result_id']})
-                        history = await client.get(f'/sessions/{sid}')
-                        save(output / 'history' / f"{case['id']}-{turn['id']}.json", history.json())
-                        print(json.dumps({'case': case['id'], 'turn': turn['id'], 'seconds': record['seconds'], 'http_status': record.get('http_status'), 'route': record.get('final', {}).get('route'), 'calls': record['model_calls']}, ensure_ascii=False), flush=True)
-                        if transport.connection_failed:
-                            result['status'] = 'provider_stopped'
-                            save(destination, result)
-                            return
-                    result['status'] = 'recorded_not_graded'
-                    save(destination, result)
-                    dataset_manager._manager.close_session(sid)
+                    await record_case(client, case, sid, output, transport)
+                    if transport.connection_failed:
+                        return
         finally:
             main.tasks.close()
 
